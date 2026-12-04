@@ -1,12 +1,19 @@
+import pytest
+
 from verifier.config import Config
 from verifier.textbook import (
     Passage,
+    Block,
     build_passages,
+    chapter_number,
     chapter_summary,
     clean_pages,
+    exclude_sections,
     length_stats,
     load_passages,
     save_passages,
+    section_summary,
+    section_title,
     split_sentences,
 )
 
@@ -74,3 +81,199 @@ def test_passages_round_trip(tmp_path):
     passages, _ = build_passages(MINI_TEXTBOOK, Config(backend="stub"))
     save_passages(passages, tmp_path / "p.jsonl")
     assert load_passages(tmp_path / "p.jsonl") == passages
+
+
+# ---------------------------------------------------------------------------
+# chapter limit (only_chapters)
+# ---------------------------------------------------------------------------
+def test_chapter_number_reads_common_label_styles():
+    assert chapter_number("Chapter 5 Advanced SQL") == 5
+    assert chapter_number("CHAPTER 12: Physical Storage") == 12
+    assert chapter_number("5 Advanced SQL") == 5
+    assert chapter_number("5. Advanced SQL") == 5
+    assert chapter_number("Preface") is None
+    assert chapter_number("") is None
+    assert chapter_number(None) is None
+
+
+def test_only_chapters_keeps_just_the_chosen_chapter():
+    passages, info = build_passages(MINI_TEXTBOOK, Config(backend="stub", only_chapters=[2]))
+    assert passages and {chapter_number(p.chapter) for p in passages} == {2}
+    assert info["only_chapters"] == [2]
+    assert info["excluded_blocks"] > 0
+
+
+def test_limited_passages_match_the_same_chapter_in_the_full_build():
+    full, _ = build_passages(MINI_TEXTBOOK, Config(backend="stub"))
+    limited, _ = build_passages(MINI_TEXTBOOK, Config(backend="stub", only_chapters=[2]))
+    assert [p.text for p in limited] == [p.text for p in full if chapter_number(p.chapter) == 2]
+    assert limited[0].passage_id == "P-00001", "ids restart inside the limited index"
+
+
+def test_only_chapters_can_keep_more_than_one_chapter():
+    passages, _ = build_passages(MINI_TEXTBOOK, Config(backend="stub", only_chapters=[1, 3]))
+    assert {chapter_number(p.chapter) for p in passages} == {1, 3}
+
+
+def test_empty_only_chapters_keeps_everything():
+    everything, info = build_passages(MINI_TEXTBOOK, Config(backend="stub", only_chapters=[]))
+    assert len({chapter_number(p.chapter) for p in everything}) >= 3
+    assert info["excluded_blocks"] == 0
+
+
+def test_a_chapter_that_is_not_there_lists_the_labels_that_were_found():
+    with pytest.raises(ValueError, match="Chapter labels the reader found") as excinfo:
+        build_passages(MINI_TEXTBOOK, Config(backend="stub", only_chapters=[99]))
+    assert "Chapter 1" in str(excinfo.value)
+
+
+def test_config_rejects_bad_only_chapters():
+    for bad in ([0], [-1], ["5"], [True], "5", 5):
+        with pytest.raises(ValueError):
+            Config(only_chapters=bad)
+    assert Config(only_chapters=[5]).only_chapters == [5]
+
+
+def test_only_chapters_is_stored_in_the_manifest(tmp_path):
+    import json
+    from conftest import build_stub_index
+    from dataclasses import replace
+
+    cfg = replace(Config(backend="stub"), only_chapters=[2], index_dir=str(tmp_path / "index"))
+    from verifier.retrieve import make_encoder
+    from verifier.textbook import build_manifest
+
+    passages, info = build_passages(MINI_TEXTBOOK, cfg)
+    manifest = build_manifest(MINI_TEXTBOOK, cfg, passages, info, make_encoder(cfg).name)
+    assert manifest["segmentation"]["only_chapters"] == [2]
+    assert [row["chapter"] for row in manifest["chapters"]] and all(
+        chapter_number(row["chapter"]) == 2 for row in manifest["chapters"]
+    )
+
+
+# ---------------------------------------------------------------------------
+# ligatures (Unicode normalisation)
+# ---------------------------------------------------------------------------
+def test_clean_pages_turns_pdf_ligatures_into_plain_letters_and_rejoins_split_words():
+    pages = [(1, "Speci\ufb01cally, systems di\ufb00er. The o\ufb03ce is o\ufb00.\nThe syntax is de-\n\ufb01ned by the standard.")]
+    text = dict(clean_pages(pages))[1]
+    for word in ("Specifically", "differ", "office", "off."):
+        assert word in text
+    assert "defined by the standard" in text
+    assert not any(ch in text for ch in "\ufb00\ufb01\ufb02\ufb03\ufb04")
+
+
+def test_unicode_normalisation_can_be_switched_off():
+    pages = [(1, "Speci\ufb01cally this stays as written.")]
+    assert "\ufb01" in dict(clean_pages(pages, normalize=False))[1]
+
+
+def test_build_passages_records_normalisation_in_info_and_manifest():
+    from verifier.retrieve import make_encoder
+    from verifier.textbook import build_manifest
+
+    cfg = Config(backend="stub")
+    passages, info = build_passages(MINI_TEXTBOOK, cfg)
+    assert info["normalize_unicode"] is True
+    manifest = build_manifest(MINI_TEXTBOOK, cfg, passages, info, make_encoder(cfg).name)
+    assert manifest["segmentation"]["normalize_unicode"] is True
+
+
+# ---------------------------------------------------------------------------
+# leaving sections out (exclude_sections)
+# ---------------------------------------------------------------------------
+def test_section_title_drops_the_number():
+    assert section_title("5.6 Summary") == "Summary"
+    assert section_title("Exercises") == "Exercises"
+    assert section_title("5.1.2 Prepared Statements") == "Prepared Statements"
+    assert section_title(None) == ""
+
+
+def test_exclude_sections_leaves_out_matching_sections_ignoring_case_and_numbers():
+    passages, info = build_passages(MINI_TEXTBOOK, Config(backend="stub", exclude_sections=["acid"]))
+    assert passages and all("acid" not in section_title(p.section).lower() for p in passages)
+    assert info["excluded_by_section"] > 0
+    assert any("ACID" in label for label in info["excluded_section_labels"])
+
+
+def test_exclude_sections_works_together_with_only_chapters():
+    passages, _ = build_passages(MINI_TEXTBOOK, Config(backend="stub", only_chapters=[3], exclude_sections=["Concurrency"]))
+    titles = {section_title(p.section) for p in passages}
+    assert {chapter_number(p.chapter) for p in passages} == {3}
+    assert titles and not any("Concurrency" in t for t in titles)
+    assert any("ACID" in t for t in titles)
+
+
+def test_exclude_sections_that_match_nothing_change_nothing():
+    full, _ = build_passages(MINI_TEXTBOOK, Config(backend="stub"))
+    same, info = build_passages(MINI_TEXTBOOK, Config(backend="stub", exclude_sections=["zzz"]))
+    assert [p.text for p in same] == [p.text for p in full]
+    assert info["excluded_by_section"] == 0 and info["excluded_section_labels"] == []
+
+
+def test_excluding_every_section_is_an_error():
+    blocks = [Block("some text", 1, "Chapter 1 X", "1.1 Exercises")]
+    with pytest.raises(ValueError, match="left out"):
+        exclude_sections(blocks, ["exercises"])
+
+
+def test_section_summary_counts_passages_per_section():
+    passages, _ = build_passages(MINI_TEXTBOOK, Config(backend="stub"))
+    rows = section_summary(passages)
+    assert sum(r["passages"] for r in rows) == len(passages)
+    assert all(r["section"] for r in rows)
+
+
+def test_config_rejects_bad_exclude_sections_and_normalisation_flag():
+    for bad in ([""], [" "], [5], "Exercises"):
+        with pytest.raises(ValueError):
+            Config(exclude_sections=bad)
+    with pytest.raises(ValueError):
+        Config(normalize_unicode="yes")
+    assert Config(exclude_sections=["Exercises", "Further Reading"]).exclude_sections == ["Exercises", "Further Reading"]
+
+
+# ---------------------------------------------------------------------------
+# a PDF whose bookmarks nest chapters under parts, like the real textbook
+# ---------------------------------------------------------------------------
+def _make_nested_pdf(path):
+    try:
+        import pymupdf as fitz
+    except ImportError:
+        fitz = pytest.importorskip("fitz")
+    words = ("A transaction groups several operations into one unit of work that is either committed or rolled back. "
+             "The database system keeps a log so that it can restore a consistent state after a failure. ") * 2
+    doc = fitz.open()
+    for page_no in range(1, 7):
+        page = doc.new_page()
+        page.insert_textbox(fitz.Rect(40, 40, 550, 800), f"Page {page_no}. " + words, fontsize=9)
+    doc.set_toc([
+        [1, "PART ONE RELATIONAL LANGUAGES", 1],
+        [2, "Chapter 4 Intermediate SQL", 1],
+        [2, "Chapter 5 Advanced SQL", 2],
+        [3, "5.1 Accessing SQL", 2],
+        [3, "5.6 Summary", 3],
+        [3, "Exercises", 4],
+        [3, "Further Reading", 5],
+        [2, "Chapter 6 Database Design", 6],
+    ])
+    doc.save(str(path))
+    doc.close()
+
+
+def test_pdf_with_chapters_nested_under_parts_needs_the_deeper_levels(tmp_path):
+    pdf = tmp_path / "book.pdf"
+    _make_nested_pdf(pdf)
+    # default levels read only the Part entries, so Chapter 5 is not found and the error says what was found
+    with pytest.raises(ValueError, match="PART ONE"):
+        build_passages(pdf, Config(backend="stub", only_chapters=[5], passage_drop_below_words=10))
+    # with the chapters one level down, the chapter limit and the section exclusion both work
+    cfg = Config(
+        backend="stub", toc_chapter_level=2, toc_section_level=3, only_chapters=[5],
+        exclude_sections=["Exercises", "Further Reading"], passage_drop_below_words=10,
+    )
+    passages, info = build_passages(pdf, cfg)
+    assert {chapter_number(p.chapter) for p in passages} == {5}
+    assert {section_title(p.section) for p in passages} == {"Accessing SQL", "Summary"}
+    assert info["excluded_by_section"] == 2
+    assert info["excluded_section_labels"] == ["Exercises", "Further Reading"]

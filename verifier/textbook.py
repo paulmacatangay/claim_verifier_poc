@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -100,8 +101,14 @@ def read_pages(path: str | Path, cfg: Config) -> tuple[list[tuple[int, str]], li
     return pages, toc
 
 
-def clean_pages(pages: list[tuple[int, str]]) -> list[tuple[int, str]]:
-    """Drop page numbers and running headers or footers, and rejoin hyphenated words."""
+def clean_pages(pages: list[tuple[int, str]], normalize: bool = True) -> list[tuple[int, str]]:
+    """Normalise Unicode, drop page numbers and running headers or footers, and rejoin hyphenated words.
+
+    Normalisation (NFKC) turns the ligature glyphs that PDFs use (the fi, ff, fl, ffi and ffl
+    ligatures) into plain letters, so keyword search and the models see ordinary words. It runs
+    first, so a word split as "de-" and "fined" across two lines is also rejoined."""
+    if normalize:
+        pages = [(page_no, unicodedata.normalize("NFKC", text)) for page_no, text in pages]
     n_pages = len(pages)
 
     def norm(line: str) -> str:
@@ -323,10 +330,72 @@ def segment(blocks: Iterable[Block], cfg: Config) -> tuple[list[Passage], int]:
 # ---------------------------------------------------------------------------
 # build, save, load, summarise
 # ---------------------------------------------------------------------------
+_SECTION_NUMBER_RE = re.compile(r"^\s*\d{1,3}(?:\.\d{1,3})*\.?\s+")
+
+
+def section_title(label: str | None) -> str:
+    """Section label without its number: '5.6 Summary' -> 'Summary'."""
+    return _SECTION_NUMBER_RE.sub("", label or "").strip()
+
+
+def exclude_sections(blocks: list[Block], words: Iterable[str]) -> tuple[list[Block], int, list[str]]:
+    """Leave out blocks whose section title contains any of the given words (case-insensitive).
+
+    Returns (kept blocks, number left out, the section labels that were left out, in book order).
+    A whole page is labelled with the last section that starts on or before it, so a page where
+    an excluded section starts is left out completely."""
+    needles = [w.strip().lower() for w in words if w.strip()]
+    kept: list[Block] = []
+    labels: list[str] = []
+    for block in blocks:
+        title = section_title(block.section).lower()
+        if title and any(needle in title for needle in needles):
+            if block.section not in labels:
+                labels.append(block.section)
+        else:
+            kept.append(block)
+    if not kept:
+        raise ValueError(f"every block was left out by exclude_sections={list(words)}; check the words you gave")
+    return kept, len(blocks) - len(kept), labels
+
+
+_CHAPTER_NUMBER_RE = re.compile(r"^\s*(?:chapter\s+)?(\d{1,3})\b", re.IGNORECASE)
+
+
+def chapter_number(label: str | None) -> int | None:
+    """Chapter number from a label such as 'Chapter 5 Advanced SQL', '5 Advanced SQL' or '5. Advanced SQL'."""
+    match = _CHAPTER_NUMBER_RE.match(label or "")
+    return int(match.group(1)) if match else None
+
+
+def limit_to_chapters(blocks: list[Block], wanted: Iterable[int]) -> tuple[list[Block], int]:
+    """Keep only blocks that belong to the wanted chapters. Returns (kept, number_excluded)."""
+    wanted = set(wanted)
+    kept = [b for b in blocks if chapter_number(b.chapter) in wanted]
+    if not kept:
+        found: list[str] = []
+        for b in blocks:
+            label = b.chapter or "(no chapter label)"
+            if label not in found:
+                found.append(label)
+        shown = "; ".join(found[:25]) + (" ..." if len(found) > 25 else "")
+        raise ValueError(
+            f"no text was found in chapter(s) {sorted(wanted)}. Chapter labels the reader found: {shown}. "
+            "Check first_pdf_page, page_offset and toc_chapter_level, or set only_chapters to []."
+        )
+    return kept, len(blocks) - len(kept)
+
+
 def build_passages(path: str | Path, cfg: Config) -> tuple[list[Passage], dict]:
     pages, toc = read_pages(path, cfg)
-    pages = clean_pages(pages)
+    pages = clean_pages(pages, cfg.normalize_unicode)
     blocks, labeling = make_blocks(pages, toc, cfg)
+    excluded = 0
+    if cfg.only_chapters:
+        blocks, excluded = limit_to_chapters(blocks, cfg.only_chapters)
+    excluded_by_section, excluded_labels = 0, []
+    if cfg.exclude_sections:
+        blocks, excluded_by_section, excluded_labels = exclude_sections(blocks, cfg.exclude_sections)
     passages, dropped = segment(blocks, cfg)
     if not passages:
         raise ValueError("no passages were produced; check the file, first_pdf_page and page_offset")
@@ -335,6 +404,12 @@ def build_passages(path: str | Path, cfg: Config) -> tuple[list[Passage], dict]:
         "pages_read": len(pages),
         "outline_entries": len(toc),
         "dropped_fragments": dropped,
+        "only_chapters": list(cfg.only_chapters),
+        "excluded_blocks": excluded,
+        "exclude_sections": list(cfg.exclude_sections),
+        "excluded_by_section": excluded_by_section,
+        "excluded_section_labels": excluded_labels,
+        "normalize_unicode": cfg.normalize_unicode,
     }
     return passages, info
 
@@ -351,6 +426,23 @@ def chapter_summary(passages: list[Passage]) -> list[dict]:
         entry["first_page"] = min(entry["first_page"], p.page_start)
         entry["last_page"] = max(entry["last_page"], p.page_end)
     return [stats[c] for c in order]
+
+
+def section_summary(passages: list[Passage]) -> list[dict]:
+    """Passages per (chapter, section), in book order."""
+    order: list[tuple[str | None, str | None]] = []
+    stats: dict[tuple[str | None, str | None], dict] = {}
+    for p in passages:
+        key = (p.chapter, p.section)
+        if key not in stats:
+            order.append(key)
+            stats[key] = {"chapter": p.chapter, "section": p.section, "passages": 0,
+                          "first_page": p.page_start, "last_page": p.page_end}
+        entry = stats[key]
+        entry["passages"] += 1
+        entry["first_page"] = min(entry["first_page"], p.page_start)
+        entry["last_page"] = max(entry["last_page"], p.page_end)
+    return [stats[k] for k in order]
 
 
 def length_stats(passages: list[Passage], cfg: Config) -> dict:
@@ -387,6 +479,9 @@ def build_manifest(path: str | Path, cfg: Config, passages: list[Passage], info:
             "passage_drop_below_words": cfg.passage_drop_below_words,
             "first_pdf_page": cfg.first_pdf_page,
             "page_offset": cfg.page_offset,
+            "only_chapters": list(cfg.only_chapters),
+            "exclude_sections": list(cfg.exclude_sections),
+            "normalize_unicode": cfg.normalize_unicode,
         },
         "reading": info,
         "length_stats": length_stats(passages, cfg),

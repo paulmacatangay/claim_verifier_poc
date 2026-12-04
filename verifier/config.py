@@ -9,7 +9,7 @@ values from the experiments (Section 3.5.2) before any reported run; set
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 BACKENDS = ("real", "stub")
@@ -27,6 +27,9 @@ class Config:
     page_offset: int = 0                # printed page = PDF page + page_offset
     toc_chapter_level: int = 1          # outline level that holds chapters
     toc_section_level: int = 2          # outline level that holds sections
+    only_chapters: list[int] = field(default_factory=list)  # keep only these chapter numbers; empty = whole file
+    exclude_sections: list[str] = field(default_factory=list)  # leave out sections whose title contains any of these words
+    normalize_unicode: bool = True      # NFKC: turns PDF ligatures such as the fi and ff glyphs into plain letters
 
     # --- retrieval (Section 3.2.3) ------------------------------------------
     top_k: int = 5
@@ -63,6 +66,16 @@ class Config:
                 raise ValueError(f"{name} must be in [0.50, 1.00), got {value}")
         if self.top_k < 1:
             raise ValueError("top_k must be at least 1")
+        if not isinstance(self.only_chapters, list) or not all(
+            isinstance(n, int) and not isinstance(n, bool) and n >= 1 for n in self.only_chapters
+        ):
+            raise ValueError("only_chapters must be a list of chapter numbers, for example [5]")
+        if not isinstance(self.exclude_sections, list) or not all(
+            isinstance(t, str) and t.strip() for t in self.exclude_sections
+        ):
+            raise ValueError('exclude_sections must be a list of section-title words, for example ["Exercises"]')
+        if not isinstance(self.normalize_unicode, bool):
+            raise ValueError("normalize_unicode must be true or false")
         if not 0 < self.passage_min_words <= self.passage_max_words:
             raise ValueError("need 0 < passage_min_words <= passage_max_words")
 

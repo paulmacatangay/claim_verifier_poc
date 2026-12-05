@@ -6,6 +6,15 @@ The runner checks the canonical SHA-256 of the uploaded 191-passage corpus, the 
 embedding dimensions, backend, models, Top-5 and original untuned parameters. It cannot authenticate the original
 PDF or the association of each embedding row with its passage; preserve the existing corrected index.
 
+## Scope: atomic claims only, not extraction
+The runner deliberately evaluates preconstructed atomic claims (pilot_claims.jsonl) and never runs spaCy claim
+extraction or the pipeline's withholding step. Its results therefore measure retrieval, NLI and the Eq. 3.11
+decision only; they say nothing about extraction quality or how many claims end-to-end runs withhold.
+For the same reason, the pre-evaluation extraction corrections made after the v0.1.0-fixed-baseline tag
+(commit 1d6eb49; see README.md) do not change what this runner computes: it calls the same Retriever, NLI
+model and decide function with the same configuration. The existing Phase 8 results were not rerun after
+those corrections, and none needs to be for that reason. Formal parameter tuning and held-out evaluation remain pending.
+
 ## Files
 - diagnose_phase8.py: retrieval-only, selected-passage NLI, full direct atomic-claim and combined modes.
 - data/benchmarks/phase8/pilot_claims.jsonl: 40 candidate atomic claims, shuffled IDs.

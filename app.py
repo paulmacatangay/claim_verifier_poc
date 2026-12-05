@@ -17,6 +17,7 @@ import streamlit as st
 from verifier.audit import AuditLogs
 from verifier.config import Config
 from verifier.decision import CONTRADICTED, INSUFFICIENT, SUPPORTED
+from verifier.extract import SkippedSentence
 from verifier.pipeline import ClaimResult, VerificationPipeline
 
 BASE = Path(__file__).resolve().parent
@@ -167,7 +168,16 @@ with verify_tab:
         cols = st.columns(4)
         cols[0].metric("Flagged for review", flagged, help="Evaluated claims only; includes some Supported claims.")
         cols[1].metric("Inference conflicts", conflicts)
-        cols[2].metric("Excluded / withheld", len(result.skipped), help="Extraction items not evaluated by NLI; not necessarily atomic claims.")
+        withheld = len(result.withheld_candidates())
+        cols[2].metric(
+            "Excluded / withheld",
+            len(result.skipped),
+            help=(
+                f"Items not evaluated by NLI: {withheld} withheld claim candidate(s) and "
+                f"{len(result.skipped) - withheld} screened-out sentence(s), from "
+                f"{result.skipped_source_sentences()} source sentence(s). Not necessarily atomic claims."
+            ),
+        )
         cols[3].metric("Median ms per claim", f"{statistics.median(latencies):.0f}" if latencies else "-")
         st.caption(
             f"Run ID {result.run_id}. Claim extraction took {result.extraction_ms:.0f} ms. "
@@ -213,8 +223,6 @@ with verify_tab:
                 st.caption(f"From the sentence: {claim.sentence}")
                 for warning in claim.warnings:
                     st.warning(warning)
-                for note in claim.notes:
-                    st.caption(f"Context added: {note}")
                 st.caption(claim.reason)
                 for item in sorted(claim.evidence, key=lambda e: e.rank):
                     status = STATUS_LABELS.get(item.status, item.status.replace("_", " "))
@@ -230,11 +238,27 @@ with verify_tab:
                     st.text(item.text)
 
         if result.skipped:
-            with st.expander(f"Excluded / withheld items ({len(result.skipped)})", expanded=True):
+            n_sentences = result.skipped_source_sentences()
+            with st.expander(
+                f"Excluded / withheld items ({len(result.skipped)} from {n_sentences} source sentence(s))",
+                expanded=True,
+            ):
                 st.caption("These items did not complete verification and are not counted as Insufficient Evidence claims.")
+                # Show each source sentence once (keyed by position, so a repeated sentence
+                # elsewhere stays separate), then every distinct item taken from it.
+                groups: dict[tuple[int, int], list[SkippedSentence]] = {}
                 for skipped in result.skipped:
-                    st.text(skipped.text)
-                    st.caption(skipped.reason)
+                    groups.setdefault((skipped.source_start, skipped.source_end), []).append(skipped)
+                for (start, end), items in groups.items():
+                    sentence = result.submitted_text[start:end] or items[0].text
+                    st.text(sentence)
+                    for skipped in items:
+                        if skipped.claim is not None:
+                            st.caption(f"Withheld claim candidate: {skipped.claim} — {skipped.reason}")
+                        elif skipped.text != sentence:
+                            st.caption(f"Excluded part: {skipped.text} — {skipped.reason}")
+                        else:
+                            st.caption(skipped.reason)
 
         st.download_button(
             "Download this run as JSON",

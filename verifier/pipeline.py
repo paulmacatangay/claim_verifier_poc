@@ -29,7 +29,7 @@ from .audit import (
 )
 from .config import Config
 from .decision import CONTRADICTED, INSUFFICIENT, SUPPORTED, decide
-from .extract import ClaimExtractor, SkippedSentence
+from .extract import NON_BLOCKING_WARNINGS, ClaimExtractor, SkippedSentence
 from .nli import NLIModel, make_nli
 from .retrieve import DenseEncoder, Retriever, make_encoder
 from .textbook import Passage, load_passages
@@ -91,6 +91,15 @@ class RunResult:
             out[claim.label] += 1
         return out
 
+    def withheld_candidates(self) -> list[SkippedSentence]:
+        """Claim candidates withheld from verification (one record per candidate)."""
+        return [item for item in self.skipped if item.claim is not None]
+
+    def skipped_source_sentences(self) -> int:
+        """Distinct source sentences behind the skipped records, keyed by position, so the
+        same sentence repeated elsewhere in the text is still counted separately."""
+        return len({(item.source_start, item.source_end) for item in self.skipped})
+
     def to_dict(self) -> dict:
         return asdict(self)
 
@@ -115,7 +124,9 @@ class VerificationPipeline:
         self.nli = nli
         self.extractor = extractor
         self.logs = logs
-        self.pipeline_version = f"poc-{__version__}+{cfg.backend}+{config_hash(cfg)}+phase6"
+        # "+pre-eval-fix1" marks the pre-evaluation extraction corrections made after the
+        # v0.1.0-fixed-baseline tag (commit 1d6eb49), so logged runs can be told apart.
+        self.pipeline_version = f"poc-{__version__}+{cfg.backend}+{config_hash(cfg)}+phase6+pre-eval-fix1"
 
     # ------------------------------------------------------------------
     @classmethod
@@ -176,16 +187,12 @@ class VerificationPipeline:
         )
         results:list[ClaimResult] = []
         for extracted in extraction.claims:
-
-            parser_warning = (
-                "the parser found no clear subject "
-                "or verb; check this claim"
-            )
-
+            # Only the parser warning lets a claim through (flagged for review);
+            # any meaning-related warning withholds it, even next to a parser warning.
             blocking_warnings = [
                 warning
                 for warning in extracted.warnings
-                if warning != parser_warning
+                if warning not in NON_BLOCKING_WARNINGS
             ]
 
             if blocking_warnings:
@@ -197,11 +204,11 @@ class VerificationPipeline:
                             + "; ".join(blocking_warnings)
                         ),
                         source_start=extracted.source_start,
-                        source_end=extracted.source_end
+                        source_end=extracted.source_end,
+                        claim=extracted.text,
                     )
                 )
                 continue
-
 
             claim_id = f"C{len(results) + 1:03d}"
             started = time.perf_counter()

@@ -185,3 +185,32 @@ def test_explicit_missing_config_does_not_fall_back(tmp_path, monkeypatch):
     at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=60).run()
     assert not at.exception
     assert any("Configuration file not found" in e.value for e in at.error)
+
+
+def test_withheld_candidates_are_grouped_under_their_source_sentence(app):
+    # One sentence gives two distinct withheld candidates: the sentence is shown once,
+    # each candidate keeps its own line and reason, and the counter counts records.
+    sentence = "It stores rows, and it supports indexes."
+    app.run()
+    app.text_area[0].set_value(sentence).run()
+    button(app, "Verify claims").click().run()
+    assert not app.exception
+    metrics = {m.label: m for m in app.metric}
+    assert int(metrics["Claims"].value) == 0
+    assert int(metrics["Excluded / withheld"].value) == 2
+    assert "2 withheld claim candidate(s)" in metrics["Excluded / withheld"].help
+    assert "from 1 source sentence(s)" in metrics["Excluded / withheld"].help
+    box = next(e for e in app.expander if e.label.startswith("Excluded / withheld items"))
+    assert box.label == "Excluded / withheld items (2 from 1 source sentence(s))"
+    assert [t.value for t in box.text] == [sentence]
+    candidates = [c.value for c in box.caption if c.value.startswith("Withheld claim candidate:")]
+    assert len(candidates) == 2
+    assert "It stores rows." in candidates[0] and "It supports indexes." in candidates[1]
+
+
+def test_claim_expander_does_not_show_context_added_notes(app):
+    app.run()
+    button(app, "Load sample text").click().run()
+    button(app, "Verify claims").click().run()
+    assert not app.exception
+    assert not any("Context added" in c.value for e in app.expander for c in e.caption)

@@ -277,3 +277,127 @@ def test_conflicting_passages_are_reported_and_logged(pipeline, monkeypatch, e, 
     payload = result.to_dict()["claims"][0]
     assert payload["conflict_flag"] is True
     assert payload["decisive_passage_id"] == claim.decisive_passage_id
+
+
+# --- warning routing and withheld-candidate reporting (pre-evaluation correction) ----------
+
+def _fixed_extraction(pipeline, monkeypatch, claims):
+    from verifier.extract import ExtractionResult
+
+    monkeypatch.setattr(pipeline.extractor, "extract", lambda _: ExtractionResult(claims=list(claims), skipped=[]))
+
+
+def test_pipeline_and_extractor_share_one_warning_definition():
+    import inspect
+
+    from verifier import extract as extract_module
+    from verifier import pipeline as pipeline_module
+
+    assert pipeline_module.NON_BLOCKING_WARNINGS is extract_module.NON_BLOCKING_WARNINGS
+    assert extract_module.PARSER_WARNING in extract_module.NON_BLOCKING_WARNINGS
+    # no second copy of the message text that could drift out of step
+    assert extract_module.PARSER_WARNING not in inspect.getsource(pipeline_module)
+
+
+def test_parser_only_warning_from_the_shared_constant_is_verified_and_flagged(pipeline, monkeypatch):
+    from verifier.extract import PARSER_WARNING, ExtractedClaim
+
+    text = "A row-level trigger executes once for each affected row."
+    _fixed_extraction(pipeline, monkeypatch, [
+        ExtractedClaim(text, text, 0, len(text), warnings=[PARSER_WARNING])])
+    result = pipeline.verify(text)
+    claim, = result.claims
+    assert claim.review_flag is True and claim.warnings == [PARSER_WARNING]
+    assert len(claim.evidence) == pipeline.cfg.top_k
+    assert result.skipped == []
+
+
+@pytest.mark.parametrize("warnings", [
+    ["Reference 'It' requires manual confirmation"],
+    ["Reference 'It' requires manual confirmation", "the parser found no clear subject or verb; check this claim"],
+    ["the parser found no clear subject or verb; check this claim", "Possible compound claim; manual decomposition required"],
+])
+def test_meaning_warning_withholds_the_claim_even_with_a_parser_warning(pipeline, monkeypatch, warnings):
+    from verifier.extract import PARSER_WARNING, ExtractedClaim
+
+    text = "It can be used to retrieve query results."
+    _fixed_extraction(pipeline, monkeypatch, [ExtractedClaim(text, text, 0, len(text), warnings=list(warnings))])
+    calls = []
+    monkeypatch.setattr(pipeline.nli, "score", lambda *a: calls.append(a))
+    result = pipeline.verify(text)
+    assert result.claims == [] and calls == []  # never reached retrieval scoring or NLI
+    withheld, = result.skipped
+    assert withheld.claim == text and withheld.text == text
+    blocking = [w for w in warnings if w != PARSER_WARNING]
+    assert withheld.reason == "Manual review required: " + "; ".join(blocking)
+    assert pipeline.logs.read_claims(result.run_id) == []
+
+
+def test_distinct_candidates_from_one_sentence_stay_distinct_records(fresh_workspace, spacy_model):
+    # Real parser: one sentence, two coordinated clauses, each with its own unresolved "it".
+    cfg, out = fresh_workspace
+    pipe = VerificationPipeline.from_config(cfg, out)
+    text = "It stores rows, and it supports indexes."
+    result = pipe.verify(text)
+    assert result.claims == []
+    assert [s.claim for s in result.skipped] == ["It stores rows.", "It supports indexes."]
+    assert {s.text for s in result.skipped} == {text}
+    assert {(s.source_start, s.source_end) for s in result.skipped} == {(0, len(text))}
+    assert "'It'" in result.skipped[0].reason and "'it'" in result.skipped[1].reason
+    # counts distinguish records (candidates) from source sentences
+    assert len(result.withheld_candidates()) == 2
+    assert result.skipped_source_sentences() == 1
+
+
+def test_same_sentence_text_at_different_positions_is_not_collapsed(pipeline, monkeypatch):
+    from verifier.extract import ExtractedClaim
+
+    sentence = "It stores rows."
+    text = f"{sentence} {sentence}"
+    warn = ["Reference 'It' requires manual confirmation"]
+    _fixed_extraction(pipeline, monkeypatch, [
+        ExtractedClaim(sentence, sentence, 0, len(sentence), warnings=warn),
+        ExtractedClaim(sentence, sentence, len(sentence) + 1, len(text), warnings=warn),
+    ])
+    result = pipeline.verify(text)
+    assert len(result.skipped) == 2
+    assert result.skipped_source_sentences() == 2
+    for item in result.skipped:
+        assert result.submitted_text[item.source_start:item.source_end] == item.text
+
+
+def test_screened_sentences_are_not_counted_as_withheld_candidates(pipeline):
+    result = pipeline.verify("What is a primary key? Define a primary key.")
+    assert result.claims == [] and len(result.skipped) == 2
+    assert all(item.claim is None for item in result.skipped)
+    assert result.withheld_candidates() == []
+    assert result.skipped_source_sentences() == 2
+
+
+def test_relative_clause_claim_now_reaches_verification(fresh_workspace, spacy_model):
+    # Previously withheld because of the relative "that". Reaching verification says
+    # nothing about the label: the stub backend's label is not checked here.
+    cfg, out = fresh_workspace
+    pipe = VerificationPipeline.from_config(cfg, out)
+    text = "A primary key is an attribute that uniquely identifies a tuple."
+    result = pipe.verify(text)
+    assert result.skipped == []
+    claim, = result.claims
+    assert claim.claim == text and claim.warnings == []
+    assert len(claim.evidence) == cfg.top_k
+    row, = pipe.logs.read_claims(result.run_id)
+    assert row["extracted_claim"] == text
+    assert len(pipe.logs.read_evidence(result.run_id)) == cfg.top_k
+
+
+def test_skipped_records_serialise_with_the_candidate_field(pipeline):
+    payload = pipeline.verify("A relation has a primary key. It must be unique.").to_dict()
+    withheld = [s for s in payload["skipped"] if s["claim"] is not None]
+    assert withheld and withheld[0]["claim"] == "It must be unique."
+    assert set(payload["skipped"][0]) == {"text", "reason", "source_start", "source_end", "claim"}
+
+
+def test_version_marks_runs_made_after_the_fixed_baseline(pipeline):
+    # Runs made with the corrected extractor must be distinguishable in the audit logs
+    # from runs of the v0.1.0-fixed-baseline code, whose version ended in "+phase6".
+    assert pipeline.pipeline_version.endswith("+phase6+pre-eval-fix1")

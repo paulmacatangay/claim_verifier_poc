@@ -120,3 +120,39 @@ python -m pytest -q
 ```
 
 Covers the Eq. 3.11 truth table, the chapter limit, section exclusion, ligature clean-up, the setup check (with stand-in models), passage segmentation, retrieval fusion and tie-breaking, claim extraction cases, log separation (no passage text and no submitted text in the evidence log), the run-to-run join, an end-to-end CLI run, and the Streamlit page driven headlessly.
+
+## Corrected Original Pipeline - Baseline Status
+
+This branch contains the corrected proof-of-concept implementation of
+claim-level verification for AI-generated database management
+instructional content.
+
+The original architecture is retained:
+
+- spaCy-based claim extraction with manual-review safeguards.
+- BM25 and all-MiniLM-L6-v2 hybrid retrieval.
+- Fixed Top-5 evidence selection.
+- DeBERTa-based Natural Language Inference.
+- Independent maximum entailment and contradiction aggregation.
+- Supported, Contradicted, and Insufficient Evidence classifications.
+- Inference conflict detection and evidence attribution.
+- Content Examination and Source Evidence audit logs.
+
+The corrected Chapter 5 configuration is provided in config.phase4.json.
+Licensed textbook files, generated indices, embeddings, research
+datasets, and audit databases are excluded from the repository.
+
+The current configuration retains an untuned fusion weight of 0.50
+and entailment and contradiction thresholds of 0.80.
+
+Software validation recorded 126 passing tests and one skipped test.
+Phases 8 and 9 completed preliminary diagnostic evaluations.
+Formal parameter tuning and held-out evaluation remain pending.
+
+Known limitations include conservative claim extraction, contextual
+reference resolution, SQL code segmentation, technical entailment
+recognition, and sensitivity to high contradiction scores.
+
+This branch serves as the corrected original baseline before formal
+evaluation and subsequent algorithmic improvements.
+

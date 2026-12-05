@@ -141,7 +141,7 @@ def clean_pages(pages: list[tuple[int, str]], normalize: bool = True) -> list[tu
 # chapter and section labelling
 # ---------------------------------------------------------------------------
 CHAPTER_RE = re.compile(r"^\s*chapter\s+(\d+)\b[\s:.\-–—]*(.*)$", re.IGNORECASE)
-SECTION_RE = re.compile(r"^\s*(\d{1,2}\.\d{1,2}(?:\.\d{1,2})?)\s+([A-Z][^.!?]{2,90})$")
+SECTION_RE = re.compile(r"^\s*(\d{1,2}\.\d{1,2}(?:\.\d{1,2})*)\s+([A-Z][^.!?]{2,90})$")
 
 
 def _flatten(text: str) -> str:
@@ -241,6 +241,7 @@ class _Sentence:
     page: int
     chapter: str | None
     section: str | None
+    page_end: int | None = None
 
 
 def _iter_sentences(blocks: Iterable[Block]) -> Iterator[_Sentence]:
@@ -265,9 +266,9 @@ def _iter_sentences(blocks: Iterable[Block]) -> Iterator[_Sentence]:
             page = first_page if i == 0 else block.page
             is_last = i == len(pieces) - 1
             if is_last and not piece.rstrip().endswith(_TERMINATORS):
-                carry = _Sentence(piece, page, block.chapter, block.section)
+                carry = _Sentence(piece, page, block.chapter, block.section, block.page)
             else:
-                yield _Sentence(piece, page, block.chapter, block.section)
+                yield _Sentence(piece, page, block.chapter, block.section, block.page)
     if carry is not None:
         yield carry
 
@@ -298,7 +299,7 @@ def segment(blocks: Iterable[Block], cfg: Config) -> tuple[list[Passage], int]:
                     chapter=current[0].chapter,
                     section=current[0].section,
                     page_start=current[0].page,
-                    page_end=current[-1].page,
+                    page_end=max(s.page_end if s.page_end is not None else s.page for s in current),
                     word_count=words,
                 )
             )
@@ -317,9 +318,9 @@ def segment(blocks: Iterable[Block], cfg: Config) -> tuple[list[Passage], int]:
         )
         for piece in pieces:
             piece_words = len(piece.split())
-            if current and words >= cfg.passage_min_words and words + piece_words > cfg.passage_max_words:
+            if current and words + piece_words > cfg.passage_max_words:
                 flush()
-            current.append(_Sentence(piece, sentence.page, sentence.chapter, sentence.section))
+            current.append(_Sentence(piece, sentence.page, sentence.chapter, sentence.section, sentence.page_end))
             words += piece_words
             if words >= cfg.passage_max_words:
                 flush()
@@ -342,8 +343,8 @@ def exclude_sections(blocks: list[Block], words: Iterable[str]) -> tuple[list[Bl
     """Leave out blocks whose section title contains any of the given words (case-insensitive).
 
     Returns (kept blocks, number left out, the section labels that were left out, in book order).
-    A whole page is labelled with the last section that starts on or before it, so a page where
-    an excluded section starts is left out completely."""
+    For generic outline-based PDFs, a whole page is labelled with the last section
+    that starts on or before it. The source-locked layout reader uses actual headings."""
     needles = [w.strip().lower() for w in words if w.strip()]
     kept: list[Block] = []
     labels: list[str] = []
@@ -387,22 +388,53 @@ def limit_to_chapters(blocks: list[Block], wanted: Iterable[int]) -> tuple[list[
 
 
 def build_passages(path: str | Path, cfg: Config) -> tuple[list[Passage], dict]:
-    pages, toc = read_pages(path, cfg)
-    pages = clean_pages(pages, cfg.normalize_unicode)
-    blocks, labeling = make_blocks(pages, toc, cfg)
+    from .chapter5_layout import SOURCE_SHA256, read_chapter5_layout
+
+    source_profile = None
+    ancillary: list[Block] = []
+    if Path(path).suffix.lower() == ".pdf" and file_sha256(path) == SOURCE_SHA256:
+        blocks, ancillary, layout_info = read_chapter5_layout(path, cfg)
+        source_profile = "chapter5-layout-v1"
+        labeling = "chapter5-layout"
+        pages_read = layout_info["pages_read"]
+        outline_entries = layout_info["outline_entries"]
+    else:
+        pages, toc = read_pages(path, cfg)
+        pages = clean_pages(pages, cfg.normalize_unicode)
+        blocks, labeling = make_blocks(pages, toc, cfg)
+        pages_read, outline_entries = len(pages), len(toc)
     excluded = 0
+    # Ancillary blocks share the chapter and parent section, but are segmented
+    # independently so they cannot interrupt a sentence in the main text.
+    all_blocks = blocks + ancillary
     if cfg.only_chapters:
-        blocks, excluded = limit_to_chapters(blocks, cfg.only_chapters)
+        all_blocks, excluded = limit_to_chapters(all_blocks, cfg.only_chapters)
     excluded_by_section, excluded_labels = 0, []
     if cfg.exclude_sections:
-        blocks, excluded_by_section, excluded_labels = exclude_sections(blocks, cfg.exclude_sections)
-    passages, dropped = segment(blocks, cfg)
+        all_blocks, excluded_by_section, excluded_labels = exclude_sections(all_blocks, cfg.exclude_sections)
+    if source_profile:
+        allowed = {id(b) for b in all_blocks}
+        passages, dropped = segment([b for b in blocks if id(b) in allowed], cfg)
+        for block in ancillary:
+            if id(block) not in allowed:
+                continue
+            extra, extra_dropped = segment([block], cfg)
+            passages.extend(extra)
+            dropped += extra_dropped
+        # Stable sort by source page, then assign unique IDs after combining streams.
+        passages.sort(key=lambda p: (p.page_start, p.page_end))
+        for i, passage in enumerate(passages, 1):
+            passage.passage_id = f"P-{i:05d}"
+    else:
+        passages, dropped = segment(all_blocks, cfg)
     if not passages:
         raise ValueError("no passages were produced; check the file, first_pdf_page and page_offset")
     info = {
         "labeling_mode": labeling,
-        "pages_read": len(pages),
-        "outline_entries": len(toc),
+        "pages_read": pages_read,
+        "outline_entries": outline_entries,
+        "source_profile": source_profile,
+        "ancillary_blocks": len(ancillary),
         "dropped_fragments": dropped,
         "only_chapters": list(cfg.only_chapters),
         "excluded_blocks": excluded,
@@ -479,6 +511,8 @@ def build_manifest(path: str | Path, cfg: Config, passages: list[Passage], info:
             "passage_drop_below_words": cfg.passage_drop_below_words,
             "first_pdf_page": cfg.first_pdf_page,
             "page_offset": cfg.page_offset,
+            "toc_chapter_level": cfg.toc_chapter_level,
+            "toc_section_level": cfg.toc_section_level,
             "only_chapters": list(cfg.only_chapters),
             "exclude_sections": list(cfg.exclude_sections),
             "normalize_unicode": cfg.normalize_unicode,

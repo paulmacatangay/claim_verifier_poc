@@ -31,7 +31,11 @@ def test_run_produces_claims_with_evidence_and_locators(pipeline):
         assert [e.rank for e in claim.evidence] == list(range(1, pipeline.cfg.top_k + 1))
         assert all("Chapter" in e.locator and "p" in e.locator for e in claim.evidence)
         assert claim.latency_ms > 0
-        assert claim.review_flag == (claim.label != "Supported")
+        assert claim.review_flag == (
+            claim.label != "Supported"
+            or claim.conflict_flag
+            or bool(claim.warnings)
+        )
     assert sum(result.counts().values()) == len(result.claims)
 
 
@@ -43,15 +47,23 @@ def test_content_is_never_rewritten(pipeline):
         assert result.submitted_text[claim.source_start : claim.source_end] == claim.sentence
 
 
-def test_evidence_status_matches_the_label(pipeline):
+def test_evidence_status_matches_individual_scores(pipeline):
     for claim in pipeline.verify(TEXT).claims:
-        statuses = [e.status for e in claim.evidence]
-        if claim.label == "Supported":
-            assert statuses.count("supporting") == 1
-        elif claim.label == "Contradicted":
-            assert statuses.count("contradicting") == 1
+        for ev in claim.evidence:
+            if ev.entailment >= pipeline.cfg.tau_entail and ev.entailment > ev.contradiction:
+                expected = "supporting"
+            elif ev.contradiction >= pipeline.cfg.tau_contra and ev.contradiction > ev.entailment:
+                expected = "contradicting"
+            else:
+                expected = "no_sufficient_evidence"
+            assert ev.status == expected
+        decisive = [ev for ev in claim.evidence if ev.is_decisive]
+        if claim.label == "Insufficient Evidence":
+            assert not decisive and claim.decisive_passage_id is None
         else:
-            assert set(statuses) == {"no_sufficient_evidence"}
+            assert len(decisive) == 1
+            assert decisive[0].passage_id == claim.decisive_passage_id
+            assert decisive[0].status == ("supporting" if claim.label == "Supported" else "contradicting")
 
 
 def test_both_logs_are_written_and_linked(fresh_workspace, spacy_model):
@@ -158,3 +170,110 @@ def test_command_line_end_to_end(tmp_path, spacy_model):
 
     shown = run("show-log", "--config", str(cfg_path))
     assert shown.returncode == 0 and payload["run_id"] in shown.stdout
+
+
+def test_parser_warning_allows_verification_but_requires_review(
+    pipeline, monkeypatch
+):
+    from verifier.extract import (
+        ExtractedClaim,
+        ExtractionResult
+    )
+
+    text = "A row-level trigger executes once for each affected row."
+
+    extracted = ExtractedClaim(
+        text=text,
+        sentence=text,
+        source_start=0,
+        source_end=len(text),
+        warnings=[
+            "the parser found no clear subject or verb; check this claim"
+        ]
+    )
+
+    monkeypatch.setattr(
+        pipeline.extractor,
+        "extract",
+        lambda text: ExtractionResult(
+            claims=[extracted],
+            skipped=[]
+        )
+    )
+
+    result = pipeline.verify(text)
+
+    assert len(result.claims) == 1
+    assert result.claims[0].claim == text
+    assert result.claims[0].review_flag is True
+    assert result.claims[0].warnings
+    assert len(result.claims[0].evidence) == pipeline.cfg.top_k
+
+def test_ambiguous_claim_requires_manual_review(pipeline):
+    result = pipeline.verify(
+        "A relation has a primary key. It must be unique."
+    )
+
+    assert len(result.claims) == 1
+
+    assert result.claims[0].claim == (
+        "A relation has a primary key."
+    )
+
+    assert any(
+        item.text == "It must be unique."
+        and "Manual review required" in item.reason
+        for item in result.skipped
+    )
+
+
+@pytest.mark.parametrize("e,c,expected_label", [
+    (0.98, 0.95, "Supported"),
+    (0.95, 0.98, "Contradicted"),
+    (0.95, 0.95, "Insufficient Evidence"),
+])
+def test_conflicting_passages_are_reported_and_logged(pipeline, monkeypatch, e, c, expected_label):
+    from verifier.extract import ExtractedClaim, ExtractionResult
+    from verifier.nli import NLIScores
+
+    text = "A statement-level trigger executes once per SQL statement."
+    extracted = ExtractedClaim(text=text, sentence=text, source_start=0, source_end=len(text))
+    monkeypatch.setattr(pipeline.extractor, "extract", lambda _: ExtractionResult(claims=[extracted], skipped=[]))
+    calls = []
+
+    def score(premises, hypothesis):
+        calls.append((len(premises), hypothesis))
+        assert len(premises) == 5
+        return [NLIScores(e, 0.01, 1-e-0.01), NLIScores(0.01, c, 1-c-0.01),
+                NLIScores(0.85, 0.05, 0.10), NLIScores(0.05, 0.85, 0.10),
+                NLIScores(0.10, 0.10, 0.80)]
+
+    monkeypatch.setattr(pipeline.nli, "score", score)
+    result = pipeline.verify(text)
+    claim, = result.claims
+    assert calls == [(5, text)]
+    assert claim.label == expected_label
+    assert claim.conflict_flag is True and claim.review_flag is True
+    assert claim.warnings == []
+    assert claim.entailment == e and claim.contradiction == c
+    assert [ev.status for ev in claim.evidence] == [
+        "supporting", "contradicting", "supporting", "contradicting", "no_sufficient_evidence"]
+    assert claim.best_supporting_passage_id == claim.evidence[0].passage_id
+    assert claim.best_contradicting_passage_id == claim.evidence[1].passage_id
+    decisive = (claim.evidence[0] if expected_label == "Supported" else
+                claim.evidence[1] if expected_label == "Contradicted" else None)
+    assert claim.decisive_passage_id == (decisive.passage_id if decisive else None)
+    assert [ev for ev in claim.evidence if ev.is_decisive] == ([decisive] if decisive else [])
+    row, = pipeline.logs.read_claims(result.run_id)
+    for key in ("conflict_flag", "review_flag", "entailment", "contradiction", "reason",
+                "best_supporting_passage_id", "best_contradicting_passage_id", "decisive_passage_id"):
+        assert row[key] == getattr(claim, key)
+    assert row["predicted_label"] == claim.label
+    for ev, logged in zip(claim.evidence, pipeline.logs.read_evidence(result.run_id)):
+        assert logged["passage_id"] == ev.passage_id
+        assert logged["evidence_status"] == ev.status
+        assert logged["is_decisive"] == ev.is_decisive
+        assert logged["reason"] == claim.reason
+    payload = result.to_dict()["claims"][0]
+    assert payload["conflict_flag"] is True
+    assert payload["decisive_passage_id"] == claim.decisive_passage_id

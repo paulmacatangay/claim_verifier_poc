@@ -1,7 +1,30 @@
-# The licensed textbook, the index built from it and the audit logs must not be shared
+
+# Licensed textbook, generated indices, benchmarks and audit logs
 data/
 *.pdf
+
+# Local research materials and archives
+*.zip
+*.xlsx
+*.sqlite
+*.sqlite3
+*.db
+*.npy
+*.jsonl
+
+# Local backups and evaluation artifacts
+baseline_phase9_*/
+backup_*/
+backups/
+
+# Python environment and caches
 __pycache__/
 .pytest_cache/
 .venv/
+*.pyc
+
+# Local configuration and credentials
 config.json
+.env
+.env.*
+!.env.example

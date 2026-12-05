@@ -1,14 +1,14 @@
 """Atomic claim extraction (thesis Section 3.2.2).
 
 spaCy's dependency parser finds sentences and clauses; rule-based decomposition
-splits coordinated main clauses into one claim each; decontextualisation replaces
-an unambiguous pronoun subject with the noun phrase it refers to.
+splits coordinated main clauses when the existing rules permit it. During this
+conservative diagnostic phase, potentially context-dependent references are
+preserved and flagged rather than automatically replaced.
 
-The rules are deliberately conservative. The thesis requires that entities,
-values and negation are preserved, so a sentence is left whole whenever a split
-could change its meaning (a shared negation, a shared leading adjunct, a clause
-with no content of its own, or coordination other than "and" / "but"). A claim
-that still depends on context is kept and carries a warning.
+The rules aim to preserve entities, values, negation and conditional scope.
+Potentially shared conditions and unresolved compound actions are retained as
+whole statements and flagged for manual decomposition. These checks are
+heuristics, not a guarantee of atomicity or correct interpretation.
 """
 
 from __future__ import annotations
@@ -89,7 +89,41 @@ class ClaimExtractor:
                 replacements, warnings, notes = self._resolve_references(span, last_subject)
                 if parser_warning:
                     warnings.append((None, parser_warning))
-                for clause, token_ids in self._split_clauses(span, replacements):
+                clauses = self._split_clauses(span, replacements)
+
+                # Phase 3: do not guess the scope of a condition in a
+                # coordinated statement, even if the parser did not split it.
+                words = {token.lower_ for token in span}
+                has_coordination = bool(words & {"and", "but", "or"})
+                has_condition = bool(
+                    words & {"if", "when", "whenever", "unless", "provided"}
+                )
+
+                if has_coordination and has_condition:
+                    clauses = [(
+                        self._render(list(span), replacements),
+                        {token.i for token in span},
+                    )]
+                    warnings.append((
+                        None,
+                        "Possible shared condition; manual decomposition required",
+                    ))
+
+                # Flag unresolved lists of actions and coordinated verbs
+                # without attempting a potentially meaning-changing rewrite.
+                elif has_coordination and len(clauses) == 1:
+                    coordinated_verbs = any(
+                        token.dep_ == "conj" and token.pos_ in {"VERB", "AUX"}
+                        for token in span
+                    )
+                    gerunds = sum(token.tag_ == "VBG" for token in span)
+                    if coordinated_verbs or gerunds >= 2:
+                        warnings.append((
+                            None,
+                            "Possible compound claim; manual decomposition required",
+                        ))
+
+                for clause, token_ids in clauses:
                     key = clause.casefold()
                     if key in seen:
                         continue
@@ -152,49 +186,54 @@ class ClaimExtractor:
                     return True
         return False
 
+
     def _resolve_references(self, span, last_subject):
-        replacements: dict[int, str] = {}
-        warnings: list[tuple[int | None, str]] = []  # (token index the message is about, message)
-        notes: list[tuple[int | None, str]] = []
-        sentence_subject = self._subject_phrase(span)
+        replacements = {}
+        warnings = []
+        notes = []
+
         for token in span:
             lower = token.lower_
-            if token.pos_ == "PRON" and token.dep_ in ("nsubj", "nsubjpass") and (
-                lower in _SINGULAR_PRONOUNS or lower in _PLURAL_PRONOUNS
+
+            if (
+                token.pos_ == "PRON"
+                and token.dep_ in ("nsubj", "nsubjpass")
+                and lower in (
+                    _SINGULAR_PRONOUNS | _PLURAL_PRONOUNS
+                )
             ):
-                wanted = "sing" if lower in _SINGULAR_PRONOUNS else "plur"
-                # a main-clause pronoun refers back to the previous sentence; a pronoun in a
-                # coordinated clause refers to the subject of this sentence; anything else is left flagged
-                from_previous = token.head.i == span.root.i
-                if from_previous:
-                    antecedent = last_subject
-                elif token.head in span.root.conjuncts:
-                    antecedent = sentence_subject
-                else:
-                    antecedent = None
-                if antecedent and antecedent[1] == wanted:
-                    phrase = antecedent[0]
-                    if token.i != span.start and re.match(r"(The|A|An) ", phrase):
-                        phrase = phrase[0].lower() + phrase[1:]
-                    replacements[token.i] = phrase
-                    notes.append((token.i, f"'{token.text}' was replaced by '{antecedent[0]}'"))
-                    if from_previous:
-                        # the previous subject is only a guess at the referent, so ask for a check
-                        warnings.append(
-                            (
-                                token.i,
-                                f"'{token.text}' was taken to mean the previous sentence's subject "
-                                f"'{antecedent[0]}'; confirm that this is the intended reference",
-                            )
-                        )
-                elif antecedent is None and self._has_local_antecedent(span, token, wanted):
-                    pass  # the pronoun refers to a noun earlier in the same sentence
-                else:
-                    warnings.append((token.i, f"unresolved reference: '{token.text}'"))
-            elif token.pos_ == "PRON" and lower in _OBJECT_PRONOUNS and token.dep_ not in _SUBJECTS:
-                warnings.append((token.i, f"pronoun '{token.text}' may need context"))
-            elif token.dep_ == "det" and lower in {"this", "these", "those"} and token.i == span.start:
-                warnings.append((token.i, f"context-dependent reference: '{token.text} {token.head.text}'"))
+                warnings.append(
+                    (
+                        token.i,
+                        f"Reference '{token.text}' requires manual confirmation"
+                    )
+                )
+
+            elif (
+                token.pos_ == "PRON"
+                and lower in _OBJECT_PRONOUNS
+                and token.dep_ not in _SUBJECTS
+            ):
+                warnings.append(
+                    (
+                        token.i,
+                        f"Pronoun '{token.text}' may need context"
+                    )
+                )
+
+            elif (
+                token.dep_ == "det"
+                and lower in {"this", "these", "those"}
+                and token.i == span.start
+            ):
+                warnings.append(
+                    (
+                        token.i,
+                        f"Context-dependent reference: "
+                        f"'{token.text} {token.head.text}'"
+                    )
+                )
+
         return replacements, warnings, notes
 
     # ------------------------------------------------------------------

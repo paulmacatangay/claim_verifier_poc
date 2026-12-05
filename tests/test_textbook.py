@@ -51,7 +51,7 @@ def test_passages_follow_the_target_length_and_carry_locators():
         assert p.section, "every passage needs a section"
         assert p.page_start >= 1 and p.page_end >= p.page_start
         assert p.word_count == len(p.text.split())
-        assert p.word_count <= cfg.passage_max_words + 40  # a final sentence may run over
+        assert p.word_count <= cfg.passage_max_words
     stats = length_stats(passages, cfg)
     assert stats["passages"] == len(passages)
     assert info["labeling_mode"] in {"headings", "outline"}
@@ -277,3 +277,73 @@ def test_pdf_with_chapters_nested_under_parts_needs_the_deeper_levels(tmp_path):
     assert {section_title(p.section) for p in passages} == {"Accessing SQL", "Summary"}
     assert info["excluded_by_section"] == 2
     assert info["excluded_section_labels"] == ["Exercises", "Further Reading"]
+
+
+# Phase 4 regression tests: independent of NLI and retrieval models.
+def test_passage_maximum_is_strict_even_below_target_minimum():
+    from verifier.textbook import segment
+    cfg = Config(backend="stub", passage_min_words=100,
+                 passage_max_words=150, passage_drop_below_words=1)
+    first = "A " + "word " * 88 + "ends."
+    second = "Another " + "word " * 78 + "ends."
+    passages, dropped = segment([Block(first + " " + second, 1, "Chapter 5 X", "5.1 X")], cfg)
+    assert [p.word_count for p in passages] == [90, 80]
+    assert dropped == 0
+    assert " ".join(p.text for p in passages) == first + " " + second
+
+
+def test_cross_page_sentence_retains_ending_page():
+    from verifier.textbook import segment
+    cfg = Config(backend="stub", passage_drop_below_words=1)
+    blocks = [Block("A trigger acts", 209, "Chapter 5 X", "5.3 X"),
+              Block("when a condition is satisfied.", 210, "Chapter 5 X", "5.3 X")]
+    passages, dropped = segment(blocks, cfg)
+    assert len(passages) == 1 and dropped == 0
+    assert passages[0].text == "A trigger acts when a condition is satisfied."
+    assert (passages[0].page_start, passages[0].page_end) == (209, 210)
+
+
+def test_reviewed_chapter5_layout():
+    from pathlib import Path
+    from verifier.chapter5_layout import SOURCE_SHA256
+    from verifier.textbook import file_sha256, build_manifest
+    source = Path(__file__).resolve().parents[1] / "data" / "textbook" / "chapter5_source.pdf"
+    if not source.exists():
+        pytest.skip("Reviewed Chapter 5 PDF not installed locally")
+    assert file_sha256(source) == SOURCE_SHA256
+    cfg = Config(backend="stub", only_chapters=[5], page_offset=182,
+                 passage_drop_below_words=1)
+    passages, info = build_passages(source, cfg)
+    assert info["source_profile"] == "chapter5-layout-v1"
+    assert info["pages_read"] == 56 and info["outline_entries"] == 0
+    assert info["dropped_fragments"] == 0
+    assert all(chapter_number(p.chapter) == 5 and 183 <= p.page_start <= p.page_end <= 238
+               and p.word_count <= 150 for p in passages)
+    assert min(p.page_start for p in passages) == 183
+    assert max(p.page_end for p in passages) == 238
+    # The floating Figure 5.11 must not interrupt the prose across pp. 209-210.
+    continued = [p for p in passages if "The clauses referencing old table as" in p.text]
+    assert continued and all((p.page_start, p.page_end) == (209, 210) for p in continued)
+    assert all("create trigger setnull" not in p.text for p in continued)
+    assert any("Figure 5.11" in (p.section or "") and "create trigger setnull" in p.text
+               for p in passages)
+    # Earlier prose on p. 206 is not mislabeled as Triggers.
+    assert any("Several database systems today support external language routines" in p.text
+               and (p.section or "").startswith("5.2.3") for p in passages)
+    assert any("A trigger is a statement" in p.text and (p.section or "").startswith("5.3 ")
+               for p in passages)
+    assert any("site takes over processing from the primary system" in p.text
+               and (p.section or "").startswith("5.3.3") for p in passages)
+    assert all("PART 2 DATABASE DESIGN" not in p.text for p in passages)
+    manifest = build_manifest(source, cfg, passages, info, "test-encoder")
+    assert manifest["source_sha256"] == SOURCE_SHA256
+    assert manifest["reading"]["source_profile"] == "chapter5-layout-v1"
+
+
+def test_reviewed_chapter5_requires_correct_page_offset():
+    from pathlib import Path
+    source = Path(__file__).resolve().parents[1] / "data" / "textbook" / "chapter5_source.pdf"
+    if not source.exists():
+        pytest.skip("Reviewed Chapter 5 PDF not installed locally")
+    with pytest.raises(ValueError, match="page_offset=182"):
+        build_passages(source, Config(backend="stub", only_chapters=[5], page_offset=0))

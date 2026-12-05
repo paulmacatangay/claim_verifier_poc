@@ -7,9 +7,10 @@
 
 The two files are joined only by ``verification_run_id`` and ``claim_id``. The
 evidence log stores passage identifiers and scores, never passage text, so the
-licensed textbook is not copied into either log. For Insufficient Evidence
-claims the evidence log keeps the attempted retrieval ranks with a
-no-sufficient-evidence reason instead of inventing a supporting passage.
+licensed textbook is not copied into either log. Passage statuses record
+independent model-predicted relationships, not human-validated evidence.
+Phase 6 records conflict and decisive passage IDs in the claim log and
+preserves the historical meaning of earlier evidence rows.
 
 The submitted text is stored once per run (``runs`` table) and each claim row
 carries the text hash, so the text is not duplicated for every claim.
@@ -76,6 +77,29 @@ CREATE TABLE IF NOT EXISTS evidence (
 );
 """
 
+# Nullable by design: old runs were not evaluated with these reporting fields.
+# Keep identifiers and SQLite types fixed (not derived from user input).
+_CLAIM_REPORT_COLUMNS = {
+    "conflict_flag": "INTEGER",
+    "entailment": "REAL",
+    "contradiction": "REAL",
+    "reason": "TEXT",
+    "best_supporting_passage_id": "TEXT",
+    "best_contradicting_passage_id": "TEXT",
+    "decisive_passage_id": "TEXT",
+}
+_EVIDENCE_REPORT_COLUMNS = {"is_decisive": "INTEGER"}
+
+
+def _add_missing_columns(db, table: str, columns: dict[str, str]) -> None:
+    # Serialize the schema inspection/ALTER operations across connections.
+    db.execute("BEGIN IMMEDIATE")
+    existing = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+    for name, sql_type in columns.items():
+        if name not in existing:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}")
+
+
 STATUS_SUPPORTING = "supporting"
 STATUS_CONTRADICTING = "contradicting"
 STATUS_RETRIEVED = "retrieved"
@@ -95,6 +119,13 @@ class ClaimRow:
     review_flag: bool
     latency_ms: float
     pipeline_version: str
+    conflict_flag: bool | None = None
+    entailment: float | None = None
+    contradiction: float | None = None
+    reason: str | None = None
+    best_supporting_passage_id: str | None = None
+    best_contradicting_passage_id: str | None = None
+    decisive_passage_id: str | None = None
 
 
 @dataclass
@@ -117,6 +148,7 @@ class EvidenceRow:
     nli_neutral: float
     evidence_status: str
     reason: str
+    is_decisive: bool | None = None
 
 
 @dataclass
@@ -148,8 +180,10 @@ class AuditLogs:
         self.evidence_path = self.log_dir / EVIDENCE_DB
         with self._connect(self.content_path) as db:
             db.executescript(_CONTENT_SCHEMA)
+            _add_missing_columns(db, "claims", _CLAIM_REPORT_COLUMNS)
         with self._connect(self.evidence_path) as db:
             db.executescript(_EVIDENCE_SCHEMA)
+            _add_missing_columns(db, "evidence", _EVIDENCE_REPORT_COLUMNS)
         for path in (self.content_path, self.evidence_path):
             with contextlib.suppress(OSError):  # best effort; not supported on every platform
                 os.chmod(path, 0o600)

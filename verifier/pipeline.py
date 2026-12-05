@@ -21,7 +21,6 @@ from . import __version__
 from .audit import (
     STATUS_CONTRADICTING,
     STATUS_NONE,
-    STATUS_RETRIEVED,
     STATUS_SUPPORTING,
     AuditLogs,
     ClaimRow,
@@ -30,7 +29,7 @@ from .audit import (
 )
 from .config import Config
 from .decision import CONTRADICTED, INSUFFICIENT, SUPPORTED, decide
-from .extract import ClaimExtractor, SkippedSentence
+from .extract import NON_BLOCKING_WARNINGS, ClaimExtractor, SkippedSentence
 from .nli import NLIModel, make_nli
 from .retrieve import DenseEncoder, Retriever, make_encoder
 from .textbook import Passage, load_passages
@@ -49,6 +48,7 @@ class EvidenceItem:
     contradiction: float
     neutral: float
     status: str
+    is_decisive: bool = False
 
 
 @dataclass
@@ -67,6 +67,10 @@ class ClaimResult:
     warnings: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     evidence: list[EvidenceItem] = field(default_factory=list)
+    conflict_flag: bool = False
+    best_supporting_passage_id: str | None = None
+    best_contradicting_passage_id: str | None = None
+    decisive_passage_id: str | None = None
 
 
 @dataclass
@@ -86,6 +90,15 @@ class RunResult:
         for claim in self.claims:
             out[claim.label] += 1
         return out
+
+    def withheld_candidates(self) -> list[SkippedSentence]:
+        """Claim candidates withheld from verification (one record per candidate)."""
+        return [item for item in self.skipped if item.claim is not None]
+
+    def skipped_source_sentences(self) -> int:
+        """Distinct source sentences behind the skipped records, keyed by position, so the
+        same sentence repeated elsewhere in the text is still counted separately."""
+        return len({(item.source_start, item.source_end) for item in self.skipped})
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -111,7 +124,9 @@ class VerificationPipeline:
         self.nli = nli
         self.extractor = extractor
         self.logs = logs
-        self.pipeline_version = f"poc-{__version__}+{cfg.backend}+{config_hash(cfg)}"
+        # "+pre-eval-fix1" marks the pre-evaluation extraction corrections made after the
+        # v0.1.0-fixed-baseline tag (commit 1d6eb49), so logged runs can be told apart.
+        self.pipeline_version = f"poc-{__version__}+{cfg.backend}+{config_hash(cfg)}+phase6+pre-eval-fix1"
 
     # ------------------------------------------------------------------
     @classmethod
@@ -170,25 +185,54 @@ class VerificationPipeline:
             pipeline_version=self.pipeline_version,
             config_json=json.dumps(self.cfg.to_dict(), sort_keys=True),
         )
-        results: list[ClaimResult] = []
-        for index, extracted in enumerate(extraction.claims, start=1):
-            claim_id = f"C{index:03d}"
+        results:list[ClaimResult] = []
+        for extracted in extraction.claims:
+            # Only the parser warning lets a claim through (flagged for review);
+            # any meaning-related warning withholds it, even next to a parser warning.
+            blocking_warnings = [
+                warning
+                for warning in extracted.warnings
+                if warning not in NON_BLOCKING_WARNINGS
+            ]
+
+            if blocking_warnings:
+                extraction.skipped.append(
+                    SkippedSentence(
+                        text=extracted.sentence,
+                        reason=(
+                            "Manual review required: "
+                            + "; ".join(blocking_warnings)
+                        ),
+                        source_start=extracted.source_start,
+                        source_end=extracted.source_end,
+                        claim=extracted.text,
+                    )
+                )
+                continue
+
+            claim_id = f"C{len(results) + 1:03d}"
             started = time.perf_counter()
             retrieved = self.retriever.retrieve(extracted.text)
             scores = self.nli.score([r.passage.text for r in retrieved], extracted.text)
             decision = decide(scores, self.cfg.tau_entail, self.cfg.tau_contra)
+            review_flag = decision.review_flag or bool(extracted.warnings)
             latency_ms = (time.perf_counter() - started) * 1000
 
+            # The final label and decisive passage still follow the original
+            # maximum aggregation. Report every passage's relationship separately.
+            decisive_index = (
+                decision.best_entail_index if decision.label == SUPPORTED
+                else decision.best_contra_index if decision.label == CONTRADICTED
+                else None
+            )
             evidence: list[EvidenceItem] = []
             for i, (item, score) in enumerate(zip(retrieved, scores)):
-                if decision.label == SUPPORTED and i == decision.best_entail_index:
+                if score.entailment >= self.cfg.tau_entail and score.entailment > score.contradiction:
                     status = STATUS_SUPPORTING
-                elif decision.label == CONTRADICTED and i == decision.best_contra_index:
+                elif score.contradiction >= self.cfg.tau_contra and score.contradiction > score.entailment:
                     status = STATUS_CONTRADICTING
-                elif decision.label == INSUFFICIENT:
-                    status = STATUS_NONE
                 else:
-                    status = STATUS_RETRIEVED
+                    status = STATUS_NONE
                 evidence.append(
                     EvidenceItem(
                         rank=item.rank,
@@ -202,8 +246,20 @@ class VerificationPipeline:
                         contradiction=score.contradiction,
                         neutral=score.neutral,
                         status=status,
+                        is_decisive=i == decisive_index,
                     )
                 )
+            best_support = max(
+                (ev for ev in evidence if ev.status == STATUS_SUPPORTING),
+                key=lambda ev: ev.entailment, default=None,
+            )
+            best_contra = max(
+                (ev for ev in evidence if ev.status == STATUS_CONTRADICTING),
+                key=lambda ev: ev.contradiction, default=None,
+            )
+            support_id = best_support.passage_id if best_support else None
+            contra_id = best_contra.passage_id if best_contra else None
+            decisive_id = evidence[decisive_index].passage_id if decisive_index is not None else None
             result = ClaimResult(
                 claim_id=claim_id,
                 claim=extracted.text,
@@ -211,7 +267,7 @@ class VerificationPipeline:
                 source_start=extracted.source_start,
                 source_end=extracted.source_end,
                 label=decision.label,
-                review_flag=decision.review_flag,
+                review_flag=review_flag,
                 entailment=decision.entailment,
                 contradiction=decision.contradiction,
                 reason=decision.reason,
@@ -219,6 +275,10 @@ class VerificationPipeline:
                 warnings=extracted.warnings,
                 notes=extracted.notes,
                 evidence=evidence,
+                conflict_flag=decision.conflict_flag,
+                best_supporting_passage_id=support_id,
+                best_contradicting_passage_id=contra_id,
+                decisive_passage_id=decisive_id,
             )
             results.append(result)
 
@@ -232,9 +292,16 @@ class VerificationPipeline:
                     source_end=extracted.source_end,
                     extracted_claim=extracted.text,
                     predicted_label=decision.label,
-                    review_flag=decision.review_flag,
+                    review_flag=review_flag,
                     latency_ms=latency_ms,
                     pipeline_version=self.pipeline_version,
+                    conflict_flag=decision.conflict_flag,
+                    entailment=decision.entailment,
+                    contradiction=decision.contradiction,
+                    reason=decision.reason,
+                    best_supporting_passage_id=support_id,
+                    best_contradicting_passage_id=contra_id,
+                    decisive_passage_id=decisive_id,
                 )
             )
             for item, score, ev in zip(retrieved, scores, evidence):
@@ -257,6 +324,7 @@ class VerificationPipeline:
                         nli_contradiction=score.contradiction,
                         nli_neutral=score.neutral,
                         evidence_status=ev.status,
+                        is_decisive=ev.is_decisive,
                         reason=decision.reason,
                     )
                 )

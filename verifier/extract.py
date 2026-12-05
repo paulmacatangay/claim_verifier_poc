@@ -1,20 +1,31 @@
 """Atomic claim extraction (thesis Section 3.2.2).
 
 spaCy's dependency parser finds sentences and clauses; rule-based decomposition
-splits coordinated main clauses into one claim each; decontextualisation replaces
-an unambiguous pronoun subject with the noun phrase it refers to.
+splits coordinated main clauses when the existing rules permit it. Potentially
+context-dependent references are preserved and flagged, never replaced: no
+pronoun is rewritten and no missing antecedent is inferred.
 
-The rules are deliberately conservative. The thesis requires that entities,
-values and negation are preserved, so a sentence is left whole whenever a split
-could change its meaning (a shared negation, a shared leading adjunct, a clause
-with no content of its own, or coordination other than "and" / "but"). A claim
-that still depends on context is kept and carries a warning.
+A relative pronoun whose antecedent the parser places in the same sentence
+("an attribute that uniquely identifies a tuple") is not a contextual
+reference and is not flagged. A demonstrative or personal pronoun that needs
+an earlier sentence ("That prevents SQL injection.") is flagged.
+
+The rules aim to preserve entities, values, negation and conditional scope.
+Potentially shared conditions and unresolved compound actions are retained as
+whole statements and flagged for manual decomposition. These checks are
+heuristics, not a guarantee of atomicity or correct interpretation.
 """
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+
+# Single authoritative text of the parser warning. A claim that carries only this
+# warning is still verified (and flagged for review); every other extraction
+# warning concerns meaning, so the pipeline withholds the claim.
+PARSER_WARNING = "the parser found no clear subject or verb; check this claim"
+NON_BLOCKING_WARNINGS = frozenset({PARSER_WARNING})
 
 _SUBJECTS = {"nsubj", "nsubjpass", "csubj", "csubjpass", "expl"}
 _SPLIT_CONJUNCTIONS = {"and", "but"}
@@ -37,10 +48,18 @@ class ExtractedClaim:
 
 @dataclass
 class SkippedSentence:
+    """A source sentence (or semicolon piece) that was not verified.
+
+    ``claim`` is None when the whole sentence was screened out (a question, a
+    heading). When the pipeline withholds one claim candidate, ``text`` is still the
+    source sentence and ``claim`` holds that candidate, so two candidates withheld
+    from the same sentence stay distinct records."""
+
     text: str
     reason: str
     source_start: int
     source_end: int
+    claim: str | None = None
 
 
 @dataclass
@@ -67,7 +86,6 @@ class ClaimExtractor:
         claims: list[ExtractedClaim] = []
         skipped: list[SkippedSentence] = []
         seen: set[str] = set()
-        last_subject: tuple[str, str | None] | None = None  # (noun phrase, "sing" | "plur" | None)
 
         for sent in doc.sents:
             raw = sent.text
@@ -86,10 +104,44 @@ class ClaimExtractor:
                 if reason:
                     skipped.append(SkippedSentence(span.text.strip(), reason, start, end))
                     continue
-                replacements, warnings, notes = self._resolve_references(span, last_subject)
+                warnings = self._reference_warnings(span)
                 if parser_warning:
                     warnings.append((None, parser_warning))
-                for clause, token_ids in self._split_clauses(span, replacements):
+                clauses = self._split_clauses(span)
+
+                # Phase 3: do not guess the scope of a condition in a
+                # coordinated statement, even if the parser did not split it.
+                words = {token.lower_ for token in span}
+                has_coordination = bool(words & {"and", "but", "or"})
+                has_condition = bool(
+                    words & {"if", "when", "whenever", "unless", "provided"}
+                )
+
+                if has_coordination and has_condition:
+                    clauses = [(
+                        self._render(list(span)),
+                        {token.i for token in span},
+                    )]
+                    warnings.append((
+                        None,
+                        "Possible shared condition; manual decomposition required",
+                    ))
+
+                # Flag unresolved lists of actions and coordinated verbs
+                # without attempting a potentially meaning-changing rewrite.
+                elif has_coordination and len(clauses) == 1:
+                    coordinated_verbs = any(
+                        token.dep_ == "conj" and token.pos_ in {"VERB", "AUX"}
+                        for token in span
+                    )
+                    gerunds = sum(token.tag_ == "VBG" for token in span)
+                    if coordinated_verbs or gerunds >= 2:
+                        warnings.append((
+                            None,
+                            "Possible compound claim; manual decomposition required",
+                        ))
+
+                for clause, token_ids in clauses:
                     key = clause.casefold()
                     if key in seen:
                         continue
@@ -101,10 +153,8 @@ class ClaimExtractor:
                             start,
                             end,
                             [m for i, m in warnings if i is None or i in token_ids],
-                            [m for i, m in notes if i is None or i in token_ids],
                         )
                     )
-                last_subject = self._subject_phrase(span) or last_subject
         return ExtractionResult(claims, skipped)
 
     # ------------------------------------------------------------------
@@ -125,84 +175,83 @@ class ClaimExtractor:
         if has_verb and span.root.tag_ == "VB":
             return "instruction, not a factual statement", None
         if text.endswith("."):
-            return None, "the parser found no clear subject or verb; check this claim"
+            return None, PARSER_WARNING
         return "no clear subject or verb (heading or fragment)", None
 
     # ------------------------------------------------------------------
     @staticmethod
-    def _subject_phrase(span) -> tuple[str, str | None] | None:
-        """Noun phrase that is the subject of the main clause, with its grammatical number."""
-        for token in span.root.children:
-            if token.dep_ in ("nsubj", "nsubjpass") and token.pos_ in ("NOUN", "PROPN"):
-                for chunk in span.doc.noun_chunks:
-                    if chunk.root.i == token.i:
-                        number = token.morph.get("Number")
-                        kind = "sing" if "Sing" in number else "plur" if "Plur" in number else None
-                        return chunk.text, kind
-        return None
+    def _has_local_antecedent(span, pronoun) -> bool:
+        """True when ``pronoun`` is a relative pronoun whose antecedent is in the same span.
 
-    @staticmethod
-    def _has_local_antecedent(span, pronoun, wanted: str) -> bool:
-        for token in span:
-            if token.i >= pronoun.i:
-                break
-            if token.pos_ in ("NOUN", "PROPN"):
-                number = token.morph.get("Number")
-                if ("Sing" in number and wanted == "sing") or ("Plur" in number and wanted == "plur"):
-                    return True
-        return False
+        The decision uses the dependency parse only: the pronoun must be tagged relative
+        (PronType=Rel, or the WDT/WP tag), its head must open a relative clause (relcl),
+        and the noun that clause modifies must come earlier in the same span. A
+        demonstrative ("That prevents SQL injection.") fails the first test, and a
+        relative pronoun the parser did not attach to a preceding noun fails the others,
+        so both stay flagged. Nothing is replaced and no antecedent is guessed."""
+        is_relative = "Rel" in pronoun.morph.get("PronType") or pronoun.tag_ in ("WDT", "WP")
+        clause = pronoun.head
+        if not is_relative or clause.dep_ != "relcl":
+            return False
+        antecedent = clause.head
+        return antecedent.pos_ in ("NOUN", "PROPN") and span.start <= antecedent.i < pronoun.i
 
-    def _resolve_references(self, span, last_subject):
-        replacements: dict[int, str] = {}
-        warnings: list[tuple[int | None, str]] = []  # (token index the message is about, message)
-        notes: list[tuple[int | None, str]] = []
-        sentence_subject = self._subject_phrase(span)
+    def _reference_warnings(self, span) -> list[tuple[int | None, str]]:
+        """Warnings for references that may depend on context, as (token index, message)."""
+        warnings: list[tuple[int | None, str]] = []
+
         for token in span:
             lower = token.lower_
-            if token.pos_ == "PRON" and token.dep_ in ("nsubj", "nsubjpass") and (
-                lower in _SINGULAR_PRONOUNS or lower in _PLURAL_PRONOUNS
+
+            if (
+                token.pos_ == "PRON"
+                and token.dep_ in ("nsubj", "nsubjpass")
+                and lower in (
+                    _SINGULAR_PRONOUNS | _PLURAL_PRONOUNS
+                )
             ):
-                wanted = "sing" if lower in _SINGULAR_PRONOUNS else "plur"
-                # a main-clause pronoun refers back to the previous sentence; a pronoun in a
-                # coordinated clause refers to the subject of this sentence; anything else is left flagged
-                from_previous = token.head.i == span.root.i
-                if from_previous:
-                    antecedent = last_subject
-                elif token.head in span.root.conjuncts:
-                    antecedent = sentence_subject
-                else:
-                    antecedent = None
-                if antecedent and antecedent[1] == wanted:
-                    phrase = antecedent[0]
-                    if token.i != span.start and re.match(r"(The|A|An) ", phrase):
-                        phrase = phrase[0].lower() + phrase[1:]
-                    replacements[token.i] = phrase
-                    notes.append((token.i, f"'{token.text}' was replaced by '{antecedent[0]}'"))
-                    if from_previous:
-                        # the previous subject is only a guess at the referent, so ask for a check
-                        warnings.append(
-                            (
-                                token.i,
-                                f"'{token.text}' was taken to mean the previous sentence's subject "
-                                f"'{antecedent[0]}'; confirm that this is the intended reference",
-                            )
-                        )
-                elif antecedent is None and self._has_local_antecedent(span, token, wanted):
-                    pass  # the pronoun refers to a noun earlier in the same sentence
-                else:
-                    warnings.append((token.i, f"unresolved reference: '{token.text}'"))
-            elif token.pos_ == "PRON" and lower in _OBJECT_PRONOUNS and token.dep_ not in _SUBJECTS:
-                warnings.append((token.i, f"pronoun '{token.text}' may need context"))
-            elif token.dep_ == "det" and lower in {"this", "these", "those"} and token.i == span.start:
-                warnings.append((token.i, f"context-dependent reference: '{token.text} {token.head.text}'"))
-        return replacements, warnings, notes
+                if self._has_local_antecedent(span, token):
+                    continue  # relative pronoun resolved inside this sentence
+                warnings.append(
+                    (
+                        token.i,
+                        f"Reference '{token.text}' requires manual confirmation"
+                    )
+                )
+
+            elif (
+                token.pos_ == "PRON"
+                and lower in _OBJECT_PRONOUNS
+                and token.dep_ not in _SUBJECTS
+            ):
+                warnings.append(
+                    (
+                        token.i,
+                        f"Pronoun '{token.text}' may need context"
+                    )
+                )
+
+            elif (
+                token.dep_ == "det"
+                and lower in {"this", "these", "those"}
+                and token.i == span.start
+            ):
+                warnings.append(
+                    (
+                        token.i,
+                        f"Context-dependent reference: "
+                        f"'{token.text} {token.head.text}'"
+                    )
+                )
+
+        return warnings
 
     # ------------------------------------------------------------------
     @staticmethod
-    def _render(tokens, replacements: dict[int, str]) -> str:
+    def _render(tokens) -> str:
         pieces = []
         for token in sorted(tokens, key=lambda t: t.i):
-            pieces.append(replacements.get(token.i, token.text) + token.whitespace_)
+            pieces.append(token.text + token.whitespace_)
         text = "".join(pieces)
         text = re.sub(r"\s+", " ", text).strip()
         text = re.sub(r"\s+([,.;:?!)])", r"\1", text)
@@ -214,9 +263,9 @@ class ClaimExtractor:
             text += "."
         return text
 
-    def _split_clauses(self, span, replacements: dict[int, str]) -> list[tuple[str, set[int]]]:
+    def _split_clauses(self, span) -> list[tuple[str, set[int]]]:
         """Return (claim text, indices of the tokens it was built from) for each clause."""
-        whole = [(self._render(list(span), replacements), {t.i for t in span})]
+        whole = [(self._render(list(span)), {t.i for t in span})]
         root = span.root
         verbs = [root] + [
             t for t in root.conjuncts if t.pos_ in ("VERB", "AUX") and t.i != root.i and span.start <= t.i < span.end
@@ -268,7 +317,7 @@ class ClaimExtractor:
                     if not own_aux:
                         prefix += root_aux
                 tokens = prefix + tokens
-            text = self._render(tokens, replacements)
+            text = self._render(tokens)
             if len(re.findall(r"[A-Za-z]+", text)) < 3:
                 return whole
             clauses.append((text, {t.i for t in tokens}))

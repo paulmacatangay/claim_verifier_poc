@@ -8,7 +8,7 @@ It takes AI-generated text, splits it into claims, finds the closest passages in
 
 | Part | Status |
 |---|---|
-| Passage segmentation, retrieval fusion, decision rule (Eq. 3.11), claim extraction, two audit logs, CLI, Streamlit page | Written and covered by 105 automated tests, all run on the **stub** backend |
+| Passage segmentation, retrieval fusion, decision rule (Eq. 3.11), claim extraction, two audit logs, CLI, Streamlit page | Written and covered by the automated test suite (163 passed, 1 skipped on Windows; see [Tests](#tests)). Pipeline tests run on the **stub** backend; extraction tests use the real spaCy parsers |
 | Chapter limit (`only_chapters`), section exclusion (`exclude_sections`), ligature clean-up (`normalize_unicode`) and the `check` command | Written and tested on the sample book and on a small generated PDF whose bookmarks nest chapters under parts. The `check` command's real-model steps are tested only with stand-in models, so run it on your computer to see the real result |
 | `real` backend (all-MiniLM-L6-v2 and cross-encoder/nli-deberta-v3-base) | Written, **not run** where this was built, because the workspace could not reach Hugging Face. Run the first-use check below before trusting it |
 | `alpha` (fusion weight) and the two NLI thresholds | **Placeholders** (0.5, 0.80, 0.80). The page warns until `"tuned": true` is set after validation selects them |
@@ -107,7 +107,11 @@ The submitted text is stored in the log, so treat `data/` as confidential and se
 ## Limitations
 
 - **Claim extraction uses a small English parser and rules.** It splits only clear "and" / "but" coordination and semicolons, and it keeps negation intact. It will miss some compound claims and mis-tag some domain words (for example it mislabels "refers" and "guarantees" as nouns in a few test sentences). Those claims are kept and carry a visible parser warning rather than being dropped. `en_core_web_md` handled the foreign-key test sentence that `en_core_web_sm` mis-parsed; compare models on the annotated claims in Experiment A before choosing one.
-- **Pronouns.** A pronoun in the same sentence is resolved to that sentence's subject. A pronoun that starts a sentence is resolved to the previous sentence's subject, which can be wrong ("A relation has a primary key. It must be unique." becomes a claim about the relation), so those claims carry a confirm-the-reference warning. Pronouns that cannot be resolved are left as written and warned.
+- **Pronouns and contextual references are never rewritten.** No pronoun is replaced and no antecedent is inferred. A claim whose subject is a pronoun such as "it", "this", "that", "they", "these" or "those" ("It can be used to retrieve query results.", "That prevents SQL injection."), or that starts with "this/these/those + noun" ("This mechanism improves performance."), carries a reference warning and is **withheld** from automated verification. It appears under *Excluded / withheld items* for manual review, not as an Insufficient Evidence claim.
+- **Relative pronouns resolved inside the sentence are not references.** When the parser marks "that" as a relative pronoun (PronType=Rel) that opens a relative clause (`relcl`) on a noun earlier in the same sentence, the claim is verified as written ("A primary key is an attribute that uniquely identifies a tuple."). The sentence is not split, and negation inside the clause is kept ("…a parameter that cannot be null."). The check reads the dependency parse, not the word, so a demonstrative "That" or a relative pronoun the parser fails to attach to a preceding noun stays withheld. "which" and "who" were never on the watched list and are not flagged, including a sentence-initial "Which is why…". This is a known gap, left unchanged so that extraction behaviour moves only where the defect was confirmed.
+- **Parser warnings do not withhold a claim.** "the parser found no clear subject or verb; check this claim" (defined once as `PARSER_WARNING` in `verifier/extract.py`) still lets the claim be verified and flags it for review. Any other extraction warning withholds the claim, including when it appears together with a parser warning.
+- **Withheld candidates keep their identity.** When one sentence yields several withheld claim candidates, each is a separate record in `skipped` with the source sentence in `text`, the candidate in `claim`, and its own reason. The page shows the source sentence once with every candidate under it. The *Excluded / withheld* counter counts records, and its help text separates withheld candidates, screened-out sentences and source sentences.
+- **Identical claims are reported once per run.** Extraction drops a claim whose text repeats an earlier claim in the same submission, even at a different position. This is unchanged from the baseline.
 - **One textbook, one edition.** A claim that is true in general but not in this book is Insufficient Evidence.
 - **Retrieval is the ceiling.** If the right passage is not in the top five, the label cannot be Supported or Contradicted. Measure retrieval recall separately (Experiment A).
 - **Section exclusion works on whole pages.** A page is labelled with the last section that starts on or before it, so a page where an excluded section starts is left out completely, including the end of the section before it.
@@ -119,4 +123,116 @@ The submitted text is stored in the log, so treat `data/` as confidential and se
 python -m pytest -q
 ```
 
-Covers the Eq. 3.11 truth table, the chapter limit, section exclusion, ligature clean-up, the setup check (with stand-in models), passage segmentation, retrieval fusion and tie-breaking, claim extraction cases, log separation (no passage text and no submitted text in the evidence log), the run-to-run join, an end-to-end CLI run, and the Streamlit page driven headlessly.
+Covers the Eq. 3.11 truth table, the chapter limit, section exclusion, ligature clean-up, the setup check (with stand-in models), passage segmentation, retrieval fusion and tie-breaking, claim extraction cases, log separation (no passage text and no submitted text in the evidence log), the run-to-run join, an end-to-end CLI run, and the Streamlit page driven headlessly. It also covers relative pronouns versus contextual references on both `en_core_web_sm` and `en_core_web_md` (the md tests skip if that model is not installed), the routing of parser and meaning-related warnings, and the reporting of withheld claim candidates.
+
+Last full run (pre-evaluation corrections, Windows, Python 3.12): **163 passed, 1 skipped**. The skipped test checks POSIX file permissions, which do not apply on Windows. The `v0.1.0-fixed-baseline` code recorded 126 passed, 1 skipped.
+
+## Corrected Original Pipeline - Baseline Status
+
+This branch contains the corrected proof-of-concept implementation of
+claim-level verification for AI-generated database management
+instructional content.
+
+The original architecture is retained:
+
+- spaCy-based claim extraction with manual-review safeguards.
+- BM25 and all-MiniLM-L6-v2 hybrid retrieval.
+- Fixed Top-5 evidence selection.
+- DeBERTa-based Natural Language Inference.
+- Independent maximum entailment and contradiction aggregation.
+- Supported, Contradicted, and Insufficient Evidence classifications.
+- Inference conflict detection and evidence attribution.
+- Content Examination and Source Evidence audit logs.
+
+The corrected Chapter 5 configuration is provided in config.phase4.json.
+Licensed textbook files, generated indices, embeddings, research
+datasets, and audit databases are excluded from the repository.
+
+The current configuration retains an untuned fusion weight of 0.50
+and entailment and contradiction thresholds of 0.80.
+
+Software validation of this baseline recorded 126 passing tests and one skipped test.
+Phases 8 and 9 completed preliminary diagnostic evaluations.
+Formal parameter tuning and held-out evaluation remain pending.
+
+Known limitations include conservative claim extraction, contextual
+reference resolution, SQL code segmentation, technical entailment
+recognition, and sensitivity to high contradiction scores.
+
+This baseline is preserved as commit `1d6eb49`, tagged
+`v0.1.0-fixed-baseline`, on branch `fixed-original-pipeline`. It is the
+corrected original baseline before formal evaluation and subsequent
+algorithmic improvements.
+
+## Pre-evaluation implementation corrections (after `1d6eb49`)
+
+The `phase10-evaluation` branch adds implementation corrections made
+before formal evaluation. They fix extraction and reporting defects. They
+are not a new verification algorithm: retrieval, BM25 settings, the dense
+model, fusion, Top-5, the NLI model, aggregation, Eq. 3.11, conflict
+detection, evidence selection, the corpus, the index and every
+configuration value (alpha 0.50, thresholds 0.80, `tuned: false`) are
+unchanged.
+
+1. **Relative pronouns.** The baseline withheld any claim whose subject
+   was the word "that", including relative clauses such as "an attribute
+   that uniquely identifies a tuple". A relative "that" attached by the
+   parser to a preceding noun in the same sentence is no longer flagged
+   (see Limitations). Standalone references stay withheld.
+2. **One parser-warning definition.** The pipeline previously recognised
+   the non-blocking parser warning by a second copy of its text. Both
+   modules now use `PARSER_WARNING` / `NON_BLOCKING_WARNINGS` from
+   `verifier/extract.py`. The warning text is unchanged.
+3. **Withheld-candidate reporting.** Each `skipped` record gains an
+   optional `claim` field (null for screened-out sentences). The page
+   groups records by source position and explains the counter. No audit
+   database schema changed; the `skipped` list is not written to the logs.
+4. **Unused code removed.** The unused pronoun-replacement plumbing in
+   the extractor (`replacements`, `last_subject`, `_subject_phrase`) and
+   the unreachable "Context added" line on the page were removed. The
+   `notes` fields remain in the result and JSON for compatibility and are
+   always empty.
+5. **Provenance.** `pipeline_version` now ends in `+phase6+pre-eval-fix1`,
+   so audit-log runs made after these corrections can be told apart from
+   baseline runs, which end in `+phase6`. The configuration hash is
+   unchanged.
+
+**Effect on Phase 8.** Phase 8 is not affected. Its runner evaluates
+preconstructed atomic claims and never runs extraction, so it was not rerun.
+
+**Controlled Phase 9 rerun.** The three saved Phase 9 lessons were rerun
+with this version. The baseline for comparison is the historical
+corrected run from commit `1d6eb49`. Both runs used the same inputs
+(SHA-256 verified), the same 191-passage index and the same untuned
+configuration. Only the audit-log directory differed.
+
+| | Baseline `1d6eb49` | Pre-eval-fix1 |
+|---|---|---|
+| Evaluated claims | 29 | 33 |
+| Withheld claim candidates | 37 | 33 |
+| Screened-out sentences | 3 | 3 |
+| NLI evidence evaluations | 145 | 165 |
+
+- **Previously evaluated claims:** all 29 remained evaluated, and no
+  claim became newly withheld.
+- **Newly evaluated claims:** the 4 additions are exactly the claims that
+  had been withheld only for the relative-"that" defect. Their 20 extra
+  evidence evaluations account for the rise from 145 to 165.
+- **Matched evidence:** all 145 evidence pairs had identical recorded
+  retrieval and NLI scores, with the same passages, ranks, labels,
+  conflict flags and decisive passages.
+- **Equations:** the retrieval, NLI, aggregation and classification
+  equations are unchanged.
+- **Regression suite:** 163 passed, 1 skipped (a POSIX file-permission
+  check that does not apply on Windows).
+- **Protected files:** all 129 protected research files are unchanged.
+
+Phase 9 has no independently adjudicated reference labels, so these
+results do not establish improved factual verification accuracy. They
+show only that more claims became eligible for verification. Timings
+come from single runs and do not establish any efficiency improvement.
+Formal parameter tuning and held-out evaluation remain pending.
+
+The detailed comparison, validation report and reproducibility manifest
+are kept locally under the gitignored `data/results/phase9_pre_eval_fix1/`.
+

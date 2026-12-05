@@ -28,11 +28,12 @@ class Decision:
     best_entail_index: int       # index (0-based) of the passage that gave E
     best_contra_index: int       # index (0-based) of the passage that gave C
     reason: str
+    conflict_flag: bool = False
 
     @property
     def review_flag(self) -> bool:
-        """Contradicted and Insufficient Evidence claims go to instructor review."""
-        return self.label != SUPPORTED
+        """Non-supported claims and strong opposing NLI signals require review."""
+        return self.label != SUPPORTED or self.conflict_flag
 
 
 def decide(scores: list[NLIScores], tau_entail: float, tau_contra: float) -> Decision:
@@ -43,16 +44,27 @@ def decide(scores: list[NLIScores], tau_entail: float, tau_contra: float) -> Dec
     e = scores[best_e].entailment
     c = scores[best_c].contradiction
 
+    # Keep the thesis decision rule unchanged. Conflict is reporting-only.
+    conflict = e >= tau_entail and c >= tau_contra
+    # Six decimals for readability; use round-trip precision when rounding
+    # would hide a strict comparison or a threshold boundary.
+    values = (e, c, tau_entail, tau_contra)
+    fmt = ".6f"
+    if any(a != b and format(a, fmt) == format(b, fmt)
+           for a in values for b in values):
+        fmt = ""
     if e >= tau_entail and e > c:
         label = SUPPORTED
-        reason = f"E={e:.2f} reached tau_E={tau_entail:.2f} and exceeds C={c:.2f}."
+        reason = f"E={e:{fmt}} reached tau_E={tau_entail:{fmt}} and exceeds C={c:{fmt}}."
     elif c >= tau_contra and c > e:
         label = CONTRADICTED
-        reason = f"C={c:.2f} reached tau_C={tau_contra:.2f} and exceeds E={e:.2f}."
+        reason = f"C={c:{fmt}} reached tau_C={tau_contra:{fmt}} and exceeds E={e:{fmt}}."
     else:
         label = INSUFFICIENT
         reason = (
-            f"Neither rule fired: E={e:.2f} (tau_E={tau_entail:.2f}), C={c:.2f} (tau_C={tau_contra:.2f}). "
-            "The retrieved passages do not establish or refute the claim."
+            f"Neither rule fired: E={e:{fmt}} (tau_E={tau_entail:{fmt}}), C={c:{fmt}} (tau_C={tau_contra:{fmt}}). "
+            "The original decision rule does not establish a definitive verdict from these scores."
         )
-    return Decision(label, e, c, best_e, best_c, reason)
+    if conflict:
+        reason += " Strong opposing NLI signals detected; manual review required."
+    return Decision(label, e, c, best_e, best_c, reason, conflict_flag=conflict)
